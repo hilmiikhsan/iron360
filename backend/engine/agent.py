@@ -160,10 +160,9 @@ def run_agent_turn(
         try:
             resp = client.messages.create(
                 model=settings.ai_model,
-                max_tokens=4096,
+                max_tokens=8192,
                 system=system,
                 tools=tool_defs,
-                thinking={"type": "adaptive"},
                 messages=messages,
             )
         except Exception as e:
