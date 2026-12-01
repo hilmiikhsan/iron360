@@ -12,6 +12,9 @@ data/.jwt_secret
 # Planning doc contains credentials — keep it out of the repo
 vapt_ai_agent.md
 
+# ---- Auto-generated files ----
+backend/engine/skills_kb.json
+
 # ---- Data / runtime ----
 data/*.db
 data/*.sqlite3
