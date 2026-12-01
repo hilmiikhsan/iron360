@@ -51,6 +51,19 @@ def seed_admin() -> None:
 async def lifespan(app: FastAPI):
     init_db()
     seed_admin()
+    # Mark any orphaned in-flight scans as stopped — they lost their runner on restart
+    from .database import SessionLocal as _SL
+    from .models import Scan as _Scan
+    _db = _SL()
+    try:
+        orphans = _db.query(_Scan).filter(_Scan.status.in_(["running", "queued", "chat_active"])).all()
+        for s in orphans:
+            s.status = "stopped"
+        if orphans:
+            _db.commit()
+            log.info("Marked %d orphaned scan(s) as stopped on startup", len(orphans))
+    finally:
+        _db.close()
     loop = asyncio.get_running_loop()
     runner.bind_loop(loop)
     from .engine import scheduler

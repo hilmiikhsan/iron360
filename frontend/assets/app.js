@@ -642,7 +642,8 @@ async function resumePentestIfActive(t) {
   if (!savedId) {
     try {
       const scans = await api(`/api/scans?target_id=${t.id}`);
-      const lastPT = scans.find((s) => s.mode === "pentest");
+      // Most recent pentest scan (highest id)
+      const lastPT = scans.filter((s) => s.mode === "pentest").sort((a, b) => b.id - a.id)[0];
       if (lastPT) savedId = lastPT.id;
     } catch (_) {}
   }
@@ -1095,6 +1096,7 @@ function handleEvent(e) {
       setAgentStatusLine(e.status);
       break;
     case "chat_turn_done": {
+      const thDone = document.getElementById("agThinking"); if (thDone) thDone.remove();
       setAgentStatusLine("");
       _resetPentestInput();
       break;
@@ -1113,6 +1115,7 @@ function handleEvent(e) {
 }
 
 function _resetPentestInput() {
+  const th = document.getElementById("agThinking"); if (th) th.remove();
   const inp = $("#chatInput"); if (inp) { inp.disabled = false; inp.focus(); }
   const sb = $("#chatSendBtn"); if (sb) sb.disabled = !(inp && inp.value.trim());
   const stopB = $("#chatStopBtn"); if (stopB) stopB.style.display = "none";
