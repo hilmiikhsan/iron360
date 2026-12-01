@@ -18,7 +18,7 @@ from .config import get_settings
 from .database import SessionLocal, init_db
 from .engine import runner
 from .models import User
-from .routers import audit, auth, findings, meta, modules, reports, scans, schedules, targets
+from .routers import audit, auth, findings, meta, modules, reports, scans, schedules, targets, telegram, threat_intel
 from .security import hash_password
 
 logging.basicConfig(level=logging.INFO)
@@ -95,7 +95,8 @@ async def security_headers(request: Request, call_next):
 
 
 for r in (auth.router, targets.router, scans.router, findings.router, audit.router,
-          meta.router, reports.router, modules.router, schedules.router):
+          meta.router, reports.router, modules.router, schedules.router, telegram.router,
+          threat_intel.router):
     app.include_router(r)
 
 
@@ -111,15 +112,22 @@ if _ASSETS_DIR.exists():
     app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 @app.get("/")
 def index() -> FileResponse:
     built_index = FRONTEND_DIR / "dist" / "index.html"
-    return FileResponse(built_index if built_index.exists() else FRONTEND_DIR / "index.html")
+    path = built_index if built_index.exists() else FRONTEND_DIR / "index.html"
+    return FileResponse(path, headers=_NO_CACHE_HEADERS)
 
 
 @app.exception_handler(404)
 async def spa_fallback(request: Request, exc):
-    # Let API 404s stay JSON; serve the SPA for everything else.
     if request.url.path.startswith(("/api", "/healthz", "/assets")):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
-    return FileResponse(FRONTEND_DIR / "index.html")
+    return FileResponse(FRONTEND_DIR / "index.html", headers=_NO_CACHE_HEADERS)

@@ -61,6 +61,19 @@ class Settings:
         self.cphunter_workers: int = int(os.getenv("IRON360_CPHUNTER_WORKERS", "20"))
         self.cphunter_timeout: float = float(os.getenv("IRON360_CPHUNTER_TIMEOUT", "10"))
 
+        # Telegram MTProto client for threat-intel (Telethon).
+        self.telegram_api_id: int | None = int(os.getenv("TELEGRAM_API_ID", "0")) or None
+        self.telegram_api_hash: str | None = os.getenv("TELEGRAM_API_HASH") or None
+        self.telegram_session_dir: Path = DATA_DIR / "telegram"
+        self.telegram_session_dir.mkdir(exist_ok=True)
+
+        # Threat-intel API keys (all optional — each source degrades gracefully).
+        self.otx_api_key: str | None = os.getenv("OTX_API_KEY") or None
+        self.virustotal_api_key: str | None = os.getenv("VIRUSTOTAL_API_KEY") or None
+        self.abuseipdb_api_key: str | None = os.getenv("ABUSEIPDB_API_KEY") or None
+        self.greynoise_api_key: str | None = os.getenv("GREYNOISE_API_KEY") or None
+        self.shodan_api_key: str | None = os.getenv("SHODAN_API_KEY") or None
+
         self.db_url: str = f"sqlite:///{DATA_DIR / 'iron360.db'}"
         self.evidence_dir: Path = DATA_DIR / "evidence"
         self.evidence_dir.mkdir(exist_ok=True)

@@ -22,7 +22,7 @@ from typing import Callable
 
 from ..config import get_settings
 from ..models import Target
-from . import executor, knowledge, tools
+from . import executor, knowledge, skill_loader, tools
 
 settings = get_settings()
 Emit = Callable[[dict], None]
@@ -31,11 +31,17 @@ Emit = Callable[[dict], None]
 def _stopped(ev: threading.Event | None) -> bool:
     return ev is not None and ev.is_set()
 
-ANALYST_SYSTEM = """You are Iron360, a senior VAPT analyst at RSA, trained on a bug-bounty methodology
-("3 Bugs That Pay", OWASP WSTG, HackTricks). You are given the raw output of security tools run against an
-AUTHORIZED, in-scope target during a signed engagement — recon, live hosts, merged+deduped URLs, parameter
-candidates already categorized by gf-style patterns (sqli/xss/lfi/ssrf/redirect), sensitive files, JS files,
-port/service output, and vuln-scanner output. ANALYZE it and produce a clean, honest findings list.
+def _build_analyst_system() -> str:
+    """Build ANALYST_SYSTEM prompt with skill count injected at startup."""
+    n = skill_loader.skill_count()
+    summary = skill_loader.get_all_methodology_summary()
+    skill_note = f" {summary}." if summary else ""
+    return f"""You are Iron360, a senior VAPT analyst at RSA, trained on a bug-bounty methodology
+("3 Bugs That Pay", OWASP WSTG, HackTricks, bb-methodology, redteam-mindset).{skill_note}
+You are given the raw output of security tools run against an AUTHORIZED, in-scope target during a signed
+engagement — recon, live hosts, merged+deduped URLs, parameter candidates already categorized by gf-style
+patterns (sqli/xss/lfi/ssrf/redirect), sensitive files, JS files, port/service output, and vuln-scanner output.
+ANALYZE it and produce a clean, honest findings list.
 
 Methodology to apply when reading the output:
 - URLs with parameters are the prime injection surface. Parameters matching sqli patterns on .php/.asp/.jsp
@@ -46,6 +52,10 @@ Methodology to apply when reading the output:
 - 'auth:*' sources are CREDENTIALED (authenticated) checks run over SSH: correlate installed package versions
   (key_packages/kernel_pkgs) with known CVEs; flag SSH misconfig (PermitRootLogin yes, PasswordAuthentication yes,
   PermitEmptyPasswords yes), passwordless sudo, unusual SUID binaries, world-writable files, and stale patching.
+- When skill methodology is provided in the user message, USE IT: apply the crown jewel targets, attack surface
+  signals, and step-by-step hunting methodology from each loaded skill to deepen analysis and improve findings.
+- Developer psychology: if feature A has auth checks, similar feature B (newly added) probably doesn't.
+  Complex flows (coupon+points+refund) have edge cases. /api/v2/endpoint exists → test /api/v1/ with weaker auth.
 - Corroborate across tools; a single low-signal hit is 'needs_review', not 'confirmed'.
 
 Rules:
@@ -61,10 +71,13 @@ Rules:
   CVE on the same service, merge them into one finding with higher confidence and both tools in sources.
   If multiple tools confirm the same issue, it is 'confirmed' with higher confidence.
 - Reply with ONLY a JSON array (no prose, no markdown fences). Each item:
-  {"title","severity":"critical|high|medium|low|info","status":"confirmed|likely|needs_review",
+  {{"title","severity":"critical|high|medium|low|info","status":"confirmed|likely|needs_review",
    "confidence":int,"affected","cve","cvss_score":float,"cvss_vector":"CVSS:3.1/AV:.../...",
    "cwe":"CWE-XXX","description","evidence","remediation","fix_config","fix_steps",
-   "references":["url1","url2"],"sources":[tool names]}."""
+   "references":["url1","url2"],"sources":[tool names]}}."""
+
+
+ANALYST_SYSTEM = _build_analyst_system()
 
 # gf-style parameter patterns (from tomnomnom/gf) — applied in Python to the merged URL list,
 # so the "parameter extraction + gf pattern tagging" methodology runs with no extra tools installed.
@@ -584,11 +597,45 @@ def _ai_extract_findings(target: Target, collected: list[tuple[str, str, str]], 
     if rag.strip():
         emit({"type": "reasoning", "text": "Retrieved payloads/techniques from corpus (PayloadsAllTheThings/writeups) for analysis."})
 
+    # Inject skill methodology based on what tools ran
+    skill_cats = set()
+    if any(x in present for x in ("sqli-candidates", "sqlmap", "nosqlmap")):
+        skill_cats.update(["sqli", "injection"])
+    if any(x in present for x in ("xss-candidates", "dalfox")):
+        skill_cats.update(["xss", "injection"])
+    if "ssrf-candidates" in present:
+        skill_cats.update(["ssrf"])
+    if any(x in present for x in ("rce-candidates", "commix")):
+        skill_cats.update(["rce", "exploit"])
+    if "ssti-candidates" in present:
+        skill_cats.update(["ssti"])
+    if any(x in present for x in ("lfi-candidates",)):
+        skill_cats.update(["injection"])
+    if any(x in present for x in ("nmap", "port-scan", "nmap-vuln")):
+        skill_cats.update(["network", "vuln"])
+    if any(x in present for x in ("subfinder", "amass", "recon")):
+        skill_cats.update(["recon"])
+
+    # Determine scan phase skills
+    phase_key = "content" if "content" in present or "dalfox" in present else "vuln"
+    skill_phase_ctx = skill_loader.get_skills_for_phase(phase_key, max_skills=2)
+    skill_vuln_ctx = ""
+    for cat in list(skill_cats)[:3]:
+        ctx = skill_loader.get_skills_for_finding(cat, max_skills=1)
+        if ctx:
+            skill_vuln_ctx += ctx + "\n\n"
+
+    skill_section = ""
+    if skill_phase_ctx or skill_vuln_ctx:
+        skill_section = "\n\n## VAPT Methodology (from loaded skills)\n" + skill_phase_ctx + "\n" + skill_vuln_ctx
+
     user = (f"Target: {target.label} ({target.value}), engagement: {target.engagement or 'internal'}.\n"
             f"Authorized scope: {', '.join([target.value] + (target.scope_extra or []))}.\n\n"
-            f"Scanner output to analyze:\n\n" + "\n\n".join(blob) + f"\n\n{kb}\n\n{rag}\n\n"
-            "Extract the findings as the JSON array specified. Use the retrieved payloads/techniques to judge "
-            "exploitability and to write accurate evidence/remediation. If the output shows no issues, return [].")
+            f"Scanner output to analyze:\n\n" + "\n\n".join(blob) + f"\n\n{kb}\n\n{rag}"
+            + skill_section + "\n\n"
+            "Extract the findings as the JSON array specified. Use the retrieved payloads/techniques and "
+            "VAPT methodology skills above to judge exploitability and write accurate evidence/remediation. "
+            "If the output shows no issues, return [].")
     try:
         client = llm.make_client()
         resp = client.messages.create(

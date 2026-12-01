@@ -12,6 +12,7 @@ const State = {
   scan: null,      // active scan object
   ws: null,
   activeMode: "pentest",  // "va" or "pentest"
+  ti: { query: "", type: "", resultsHtml: "", history: [], es: null },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -103,7 +104,7 @@ function renderLogin() {
     <div class="login-wrap">
       <form class="login-card" id="loginForm">
         <div class="brand-mark"><div class="logo">I</div><h1>Iron360</h1></div>
-        <div class="login-sub">VAPT AI Console &middot; RSA Offensive Security</div>
+        <div class="login-sub">VAPT AI Console &middot; Iron360</div>
         <label class="field"><span>Username</span><input id="u" autocomplete="username" autofocus /></label>
         <label class="field"><span>Password</span><input id="p" type="password" autocomplete="current-password" /></label>
         <button class="btn" type="submit">Sign in</button>
@@ -173,7 +174,7 @@ function renderShell() {
 
   document.getElementById("app").innerHTML = `
     <div class="shell">
-      <aside class="sidebar">
+      <aside class="sidebar" id="sidebar">
         <div class="brand"><div class="logo">I</div><div><b>Iron360</b><small>OFFENSIVE CONSOLE</small></div></div>
         ${nav}
         <div class="spacer"></div>
@@ -182,10 +183,12 @@ function renderShell() {
           <button class="btn ghost sm" id="logoutBtn">Exit</button>
         </div>
       </aside>
+      <div class="mob-overlay" id="mobOverlay"></div>
       <div class="main">
         <div class="topbar">
+          <button class="mob-hamburger" id="mobHamburger" aria-label="Menu">☰</button>
           <div class="target-switch" id="targetSwitch"></div>
-          <h2 id="viewTitle"></h2>
+          <h2 id="viewTitle" class="mob-hide-title"></h2>
           <div class="spacer"></div>
           <span class="pill ${State.status && State.status.ai_engine === "live" ? "live" : "demo"}" id="enginePill"></span>
         </div>
@@ -198,7 +201,20 @@ function renderShell() {
 
   $("#logoutBtn").addEventListener("click", () => logout());
   $("#drawerBg").addEventListener("click", closeDrawer);
-  document.querySelectorAll("[data-nav]").forEach((a) => a.addEventListener("click", () => setView(a.dataset.nav)));
+
+  // Mobile hamburger menu
+  const sidebar = $("#sidebar");
+  const overlay = $("#mobOverlay");
+  const ham = $("#mobHamburger");
+  function openSidebar() { sidebar.classList.add("mob-open"); overlay.classList.add("show"); }
+  function closeSidebar() { sidebar.classList.remove("mob-open"); overlay.classList.remove("show"); }
+  ham.addEventListener("click", openSidebar);
+  overlay.addEventListener("click", closeSidebar);
+
+  document.querySelectorAll("[data-nav]").forEach((a) => a.addEventListener("click", () => {
+    closeSidebar();
+    setView(a.dataset.nav);
+  }));
   renderTargetSwitch();
   renderEnginePill();
 }
@@ -215,7 +231,7 @@ function renderEnginePill() {
 function renderTargetSwitch() {
   const t = currentTarget();
   const box = $("#targetSwitch");
-  const label = t ? `<b>${esc(t.value)}</b><small>${esc(t.label)}${t.engagement ? " · " + esc(t.engagement) : ""}</small>`
+  const label = t ? `<b>${esc(t.value)}</b><small>${esc(t.label)}</small>`
                   : `<b>No target</b><small>add one to begin</small>`;
   const dotColor = t ? (t.authorized ? "var(--ok)" : "var(--warn)") : "var(--muted)";
   box.innerHTML = `
@@ -234,7 +250,7 @@ function toggleTargetMenu() {
     menu.innerHTML = State.targets.map((t) => `
       <div class="opt" data-pick="${t.id}">
         <span class="dot" style="width:8px;height:8px;border-radius:50%;background:${t.authorized ? "var(--ok)" : "var(--warn)"}"></span>
-        <div><b>${esc(t.value)}</b><small>${esc(t.label)}${t.engagement ? " · " + esc(t.engagement) : ""}</small></div>
+        <div><b>${esc(t.value)}</b><small>${esc(t.label)}</small></div>
         <span class="pill ${t.authorized ? "confirmed" : "needs_review"}">${t.authorized ? "authorized" : "unauthorized"}</span>
       </div>`).join("") + `
       <div class="add"><button class="btn secondary" id="addTargetQuick">+ Add target / scope</button></div>`;
@@ -255,12 +271,16 @@ const TITLES = { dashboard: "Dashboard", pentest: "AI Pentest Console", findings
 function setView(view) {
   State.view = view;
   // Don't close WebSocket on navigation — let scans run in background.
-  // WS is only closed when explicitly starting a new scan or switching modes.
+  // But close threat-intel SSE when navigating away from threat-intel.
+  if (view !== "threat-intel" && State.ti.es) {
+    try { State.ti.es.close(); } catch (_) {}
+    State.ti.es = null;
+  }
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === view));
   $("#viewTitle").textContent = TITLES[view] || "";
   const views = {
     dashboard: viewDashboard, pentest: viewPentest, findings: viewFindings, reports: viewReports,
-    "domain-health": viewDomainHealth, "threat-intel": () => viewModule("threat-intel"),
+    "domain-health": viewDomainHealth, "threat-intel": viewThreatIntel,
     "dark-web": () => viewModule("dark-web"), "siem-log": () => viewModule("siem-log"),
     targets: viewTargets, knowledge: viewKnowledge, schedules: viewSchedules, trending: viewTrending, audit: viewAudit, settings: viewSettings,
   };
@@ -1528,6 +1548,590 @@ async function viewDomainHealth() {
       <div class="section-title"><h3>Issues (${h.issues.length})</h3></div>
       <div class="card">${h.issues.length ? h.issues.map((i) => `<div class="row" style="margin:6px 0"><span class="pill ${i.sev}">${i.sev}</span><span>${esc(i.msg)}</span></div>`).join("") : `<div class="muted">No issues detected — looking good!</div>`}</div>`;
   } catch (e) { c.innerHTML = `<div class="empty"><h3>Domain Health</h3><p>${esc(e.message)}</p></div>`; }
+}
+
+/* ----------------------------- Threat Intel (Telegram) ----------------------------- */
+async function viewThreatIntel() {
+  const c = $("#content");
+  c.innerHTML = `<div class="muted">Loading Telegram status…</div>`;
+  let st;
+  try { st = await api("/api/telegram/status"); } catch (e) { st = { configured: false, connected: false }; }
+
+  if (!st.configured) {
+    c.innerHTML = `<div class="card"><h3 style="margin:0 0 8px">Telegram Integration</h3>
+      <p class="muted">TELEGRAM_API_ID and TELEGRAM_API_HASH belum dikonfigurasi di .env server.</p></div>`;
+    return;
+  }
+
+  if (!st.connected) {
+    c.innerHTML = `
+      <div class="card">
+        <h3 style="margin:0 0 4px">Telegram — Connect Account</h3>
+        <p class="muted" style="margin-bottom:12px">Hubungkan akun Telegram untuk monitoring channel threat-intel, data leak, dan IOC sharing.</p>
+        <div id="tgAuthFlow">
+          <div id="tgStep1">
+            <label class="label">Phone number (format: +628xxx)</label>
+            <div class="row" style="gap:8px">
+              <input class="input" id="tgPhone" placeholder="+628xxxxxxxxxx" style="flex:1" />
+              <button class="btn sm" id="tgSendCode">Send Code</button>
+            </div>
+          </div>
+          <div id="tgStep2" hidden>
+            <label class="label" style="margin-top:12px">Verification code (cek Telegram kamu)</label>
+            <div class="row" style="gap:8px">
+              <input class="input" id="tgCode" placeholder="12345" style="flex:1" />
+              <button class="btn sm" id="tgVerify">Verify</button>
+            </div>
+          </div>
+          <div id="tgStep2FA" hidden>
+            <label class="label" style="margin-top:12px">2FA Password (akun kamu pakai Two-Step Verification)</label>
+            <div class="row" style="gap:8px">
+              <input class="input" id="tg2FA" type="password" placeholder="Telegram 2FA password" style="flex:1" />
+              <button class="btn sm" id="tgVerify2FA">Submit</button>
+            </div>
+          </div>
+          <div id="tgStatus" class="muted" style="margin-top:8px"></div>
+        </div>
+      </div>`;
+    _bindTgAuth();
+    return;
+  }
+
+  // Connected — show unified threat-intel dashboard
+  c.innerHTML = `
+    <div class="card">
+      <div class="row spread">
+        <h3 style="margin:0">Threat Intelligence</h3>
+        <button class="btn sm danger" id="tgDisconnect">Disconnect Telegram</button>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h3 style="margin:0 0 8px">Unified Search</h3>
+      <p class="muted" style="margin-bottom:8px">Masukkan IP, domain, hash (MD5/SHA1/SHA256), URL, atau keyword.</p>
+      <div class="row" style="gap:8px">
+        <input class="input" id="tiQuery" placeholder="e.g. 1.2.3.4, example.com, ransomware…" style="flex:1" />
+        <select class="input" id="tiType" style="width:120px">
+          <option value="">Auto-detect</option>
+          <option value="ip">IP</option>
+          <option value="domain">Domain</option>
+          <option value="hash">Hash</option>
+          <option value="url">URL</option>
+          <option value="keyword">Keyword</option>
+        </select>
+        <button class="btn sm" id="tiSearchBtn">Search</button>
+      </div>
+      <div id="tiHistory" style="margin-top:8px"></div>
+      <div id="tiResults" style="margin-top:12px"></div>
+    </div>
+    <div id="tgMessages" style="margin-top:12px"></div>`;
+
+  $("#tgDisconnect").addEventListener("click", async () => {
+    const yes = await showDialog({ title: "Disconnect Telegram?", message: "Session Telegram akan dihapus. Kamu perlu re-auth untuk konek kembali.", danger: true, okText: "Disconnect" });
+    if (!yes) return;
+    try { await api("/api/telegram/auth/disconnect", { method: "POST" }); toast("Telegram disconnected", "success"); viewThreatIntel(); } catch (e) { toast(e.message, "error"); }
+  });
+
+  // On page refresh State.ti is empty — restore from sessionStorage
+  if (!State.ti.query) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem("ti_state") || "null");
+      if (saved) {
+        State.ti.query = saved.query || "";
+        State.ti.type = saved.type || "";
+        State.ti.resultsHtml = saved.resultsHtml || "";
+        State.ti.history = saved.history || [];
+      }
+    } catch {}
+  }
+
+  _renderTiHistory();
+
+  $("#tiSearchBtn").addEventListener("click", _runTiSearch);
+  $("#tiQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") _runTiSearch(); });
+
+  // Restore cached results snapshot
+  if (State.ti.query) {
+    $("#tiQuery").value = State.ti.query;
+    if ($("#tiType")) $("#tiType").value = State.ti.type;
+    const snap = State.ti.resultsHtml || "";
+    if (snap && snap.includes("ti-live-header")) {
+      $("#tiResults").innerHTML = snap;
+      _bindTiTelegramMsgButtons();
+    } else if (snap && snap.includes("card")) {
+      $("#tiResults").innerHTML = snap;
+      _bindTiTelegramMsgButtons();
+    }
+  }
+}
+
+function _renderTiHistory() {
+  const hbox = $("#tiHistory");
+  if (!hbox) return;
+  if (!State.ti.history.length) { hbox.innerHTML = ""; return; }
+  const lvlColor = { critical: "critical", high: "high", medium: "medium", low: "low", clean: "info", unknown: "demo" };
+  hbox.innerHTML = `<div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
+    <span class="muted" style="font-size:0.8em">Recent:</span>
+    ${State.ti.history.map((h, i) =>
+      `<button class="pill ${lvlColor[h.level] || "demo"}" style="cursor:pointer;border:none;font-size:0.8em" data-hi="${i}">${esc(h.query)}</button>`
+    ).join("")}
+    <button class="btn sm" id="tiClearHistory" style="font-size:0.75em;padding:2px 8px">Clear</button>
+  </div>`;
+  hbox.querySelectorAll("[data-hi]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const h = State.ti.history[+btn.dataset.hi];
+      if (!h) return;
+      $("#tiQuery").value = h.query;
+      $("#tiType").value = h.type;
+      _runTiSearch();
+    });
+  });
+  $("#tiClearHistory")?.addEventListener("click", () => {
+    State.ti.history = [];
+    _renderTiHistory();
+  });
+}
+
+async function _runTiSearch() {
+  const q = $("#tiQuery").value.trim();
+  if (!q) return;
+  const t = $("#tiType").value || undefined;
+  const box = $("#tiResults");
+  const btn = $("#tiSearchBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Searching…"; }
+
+  if (State.ti.es) { try { State.ti.es.close(); } catch (_) {} State.ti.es = null; }
+
+  State.ti.query = q;
+  State.ti.type = t || "";
+  State.ti.resultsHtml = "";
+
+  // Interval registry — cleared on done/error
+  const _ivals = [];
+  const _clearAll = () => { _ivals.forEach(clearInterval); _ivals.length = 0; };
+
+  // Cycling messages shown inside each loading source card
+  const SRC_MSGS = [
+    "Connecting to API…",
+    "Querying threat database…",
+    "Fetching intelligence data…",
+    "Cross-referencing indicators…",
+    "Analyzing response payload…",
+    "Processing threat findings…",
+  ];
+
+  // Cycling header status messages shown while sources are running
+  const HDR_MSGS = [
+    `Detecting indicator type for <strong>${esc(q)}</strong>…`,
+    "Querying threat intelligence sources…",
+    "Cross-referencing global threat databases…",
+    "Correlating indicators of compromise…",
+    "Analyzing threat signatures…",
+    "Building threat intelligence profile…",
+  ];
+
+  let _hdrIdx = 0;
+  let _completedSrc = 0;
+  let _totalSrc = 6;
+  const _sources = {};
+  let _analysis = null;
+  let _aiText = "";
+
+  // Build initial live UI
+  box.innerHTML = `
+    <div id="tiLiveHeader" class="ti-live-header">
+      <div class="ti-status-row">
+        <span class="ti-dot-pulse"></span>
+        <span id="tiStatusText" style="flex:1">${HDR_MSGS[0]}</span>
+        <span class="ti-badge" id="tiIndicatorType">${esc(t || "detecting…")}</span>
+        <span class="ti-src-count" id="tiSrcCount">0 / ${_totalSrc}</span>
+      </div>
+      <div class="ti-phase-row">
+        <span class="ti-phase-step active" id="tiPhase0">Detect</span>
+        <span class="ti-phase-sep">›</span>
+        <span class="ti-phase-step" id="tiPhase1">Collect</span>
+        <span class="ti-phase-sep">›</span>
+        <span class="ti-phase-step" id="tiPhase2">Analyze</span>
+        <span class="ti-phase-sep">›</span>
+        <span class="ti-phase-step" id="tiPhase3">Complete</span>
+      </div>
+      <div class="ti-progress-track">
+        <div class="ti-progress-fill" id="tiProgressFill" style="width:2%"></div>
+      </div>
+    </div>
+    <div id="tiSourceCards" class="ti-source-grid"></div>
+    <div id="tiAiSection" style="display:none;margin-top:4px"></div>`;
+
+  // Helper: set phase indicator
+  function _setPhase(phase) {
+    for (let i = 0; i < 4; i++) {
+      const el = $(`#tiPhase${i}`);
+      if (!el) continue;
+      el.className = i < phase ? "ti-phase-step done" : i === phase ? "ti-phase-step active" : "ti-phase-step";
+    }
+  }
+
+  // Helper: update progress bar + status text
+  function _setProgress(pct, html) {
+    const pf = $("#tiProgressFill");
+    if (pf) pf.style.width = pct + "%";
+    if (html !== undefined) {
+      const st = $("#tiStatusText");
+      if (st) st.innerHTML = html;
+    }
+  }
+
+  // Cycle header message while searching
+  const hdrIval = setInterval(() => {
+    if (_completedSrc < _totalSrc) {
+      _hdrIdx = (_hdrIdx + 1) % HDR_MSGS.length;
+      const st = $("#tiStatusText");
+      if (st) st.innerHTML = HDR_MSGS[_hdrIdx];
+    }
+  }, 2200);
+  _ivals.push(hdrIval);
+
+  // Create a source card in loading state
+  function _mkSourceCard(name) {
+    if (_sources[name]) return _sources[name];
+    const div = document.createElement("div");
+    div.className = "ti-source-card ti-loading";
+    div.id = `tiSrc_${name}`;
+    div.innerHTML = `
+      <div class="ti-src-header">
+        <span class="ti-dot-pulse" id="tiSrcDot_${name}"></span>
+        <span class="ti-src-name">${esc(name)}</span>
+        <span class="ti-src-pill" id="tiSrcPill_${name}">querying</span>
+      </div>
+      <div class="ti-loading-bar" id="tiSrcBar_${name}">
+        <div class="ti-loading-bar-fill"></div>
+      </div>
+      <div class="ti-src-msg" id="tiSrcMsg_${name}">Connecting to API…</div>`;
+    $("#tiSourceCards").appendChild(div);
+    _sources[name] = div;
+
+    let mi = 0;
+    const iv = setInterval(() => {
+      if (!div.classList.contains("ti-loading")) return;
+      mi = (mi + 1) % SRC_MSGS.length;
+      const m = $(`#tiSrcMsg_${name}`);
+      if (m) m.textContent = SRC_MSGS[mi];
+    }, 850);
+    _ivals.push(iv);
+    return div;
+  }
+
+  // Finish a source card with results
+  function _finishSourceCard(name, status, data, error) {
+    const card = $(`#tiSrc_${name}`) || _mkSourceCard(name);
+    card.classList.remove("ti-loading");
+    card.classList.add(status === "ok" ? "ti-done" : "ti-error");
+
+    // Replace pulsing dot with static icon
+    const dot = $(`#tiSrcDot_${name}`);
+    if (dot) {
+      const icon = document.createElement("span");
+      icon.style.cssText = `font-weight:bold;font-size:0.85em;color:${status === "ok" ? "#22c55e" : "var(--danger,#ef4444)"}`;
+      icon.textContent = status === "ok" ? "✓" : "✗";
+      dot.replaceWith(icon);
+    }
+
+    const pill = $(`#tiSrcPill_${name}`);
+    if (pill) { pill.className = `ti-src-pill ${status === "ok" ? "done" : "error"}`; pill.textContent = status === "ok" ? "done" : "error"; }
+
+    const bar = $(`#tiSrcBar_${name}`);
+    if (bar) bar.remove();
+
+    const msg = $(`#tiSrcMsg_${name}`);
+    if (msg) {
+      msg.className = "ti-src-body";
+      msg.style.fontStyle = "";
+      msg.innerHTML = status !== "ok"
+        ? `<span class="muted">${esc(error || "Failed")}</span>`
+        : _renderTiSourceBody(name, data || {});
+    }
+  }
+
+  // SSE connection
+  const url = `/api/threat-intel/stream?q=${encodeURIComponent(q)}${t ? "&type=" + t : ""}&_auth=${encodeURIComponent(State.token)}`;
+  let es;
+  try {
+    es = new EventSource(url);
+    State.ti.es = es;
+  } catch (e) {
+    _clearAll();
+    box.innerHTML = `<div class="card" style="border-left:3px solid var(--danger)"><div class="muted">Failed to connect: ${esc(e.message)}</div></div>`;
+    if (btn) { btn.disabled = false; btn.textContent = "Search"; }
+    return;
+  }
+
+  es.onmessage = (ev) => {
+    let event;
+    try { event = JSON.parse(ev.data); } catch { return; }
+
+    if (event.type === "start") {
+      const itype = event.indicator_type || t || "auto";
+      const itEl = $("#tiIndicatorType"); if (itEl) itEl.textContent = itype;
+      _totalSrc = event.source_count || _totalSrc;
+      const sc = $("#tiSrcCount"); if (sc) sc.textContent = `0 / ${_totalSrc}`;
+      _setPhase(1);
+      _setProgress(5, `Querying <strong>${_totalSrc}</strong> threat intelligence sources for <strong>${esc(itype)}</strong>…`);
+
+    } else if (event.type === "source_start") {
+      _mkSourceCard(event.source);
+
+    } else if (event.type === "source_done") {
+      _completedSrc++;
+      _finishSourceCard(event.source, event.status, event.data, event.error);
+      const sc = $("#tiSrcCount"); if (sc) sc.textContent = `${_completedSrc} / ${_totalSrc}`;
+      _setProgress(5 + Math.round((_completedSrc / _totalSrc) * 65));
+
+    } else if (event.type === "ai_start") {
+      _setPhase(2);
+      _setProgress(75, "AI analyzing collected threat intelligence…");
+      const aiSec = $("#tiAiSection");
+      if (aiSec) {
+        aiSec.style.display = "";
+        aiSec.innerHTML = `
+          <div class="ti-ai-wrap">
+            <div class="ti-ai-hdr">
+              <span class="ti-dot-pulse"></span>
+              <span>AI Threat Analysis</span>
+              <span class="ti-ai-sub" id="tiAiSub">Reading intelligence data…</span>
+            </div>
+            <div id="tiAiStream" class="ti-ai-stream"><span class="ti-cursor">▋</span></div>
+          </div>`;
+        _aiText = "";
+
+        // Cycle the sub-label while AI is thinking
+        const aiSubs = ["Reading intelligence data…", "Cross-correlating findings…", "Building threat assessment…", "Generating recommendations…"];
+        let ai = 0;
+        const aiIval = setInterval(() => {
+          const el = $("#tiAiSub"); if (el) { ai = (ai + 1) % aiSubs.length; el.textContent = aiSubs[ai]; }
+        }, 1800);
+        _ivals.push(aiIval);
+      }
+
+    } else if (event.type === "ai_token") {
+      _aiText += event.text || "";
+      const streamEl = $("#tiAiStream");
+      if (streamEl) streamEl.innerHTML = `${esc(_aiText)}<span class="ti-cursor">▋</span>`;
+      _setProgress(Math.min(94, 76 + Math.floor(_aiText.length / 25)));
+
+    } else if (event.type === "analysis") {
+      _analysis = event.data;
+      const aiSec = $("#tiAiSection");
+      if (aiSec) aiSec.innerHTML = _renderTiAnalysis(event.data);
+
+    } else if (event.type === "ai_error") {
+      const aiSec = $("#tiAiSection");
+      if (aiSec) aiSec.innerHTML = `<div class="card" style="border-left:3px solid var(--warn)"><div class="muted">AI analysis unavailable: ${esc(event.text || "")}</div></div>`;
+
+    } else if (event.type === "done") {
+      _clearAll();
+      es.close();
+      State.ti.es = null;
+      _setPhase(3);
+      _setProgress(100, `Analysis complete — <strong>${esc(q)}</strong>`);
+      // Swap header pulsing dot → done dot
+      const hdrDot = document.querySelector("#tiLiveHeader .ti-dot-pulse");
+      if (hdrDot) { const d = document.createElement("span"); d.className = "ti-dot-done"; hdrDot.replaceWith(d); }
+      if (btn) { btn.disabled = false; btn.textContent = "Search"; }
+      State.ti.resultsHtml = box.innerHTML;
+      const level = _analysis?.threat_level || "unknown";
+      State.ti.history = [{ query: q, type: t || "", level }, ...State.ti.history.filter(h => h.query !== q)].slice(0, 10);
+      // Persist across page refresh
+      try { sessionStorage.setItem("ti_state", JSON.stringify({ query: State.ti.query, type: State.ti.type, resultsHtml: State.ti.resultsHtml, history: State.ti.history })); } catch {}
+      _renderTiHistory();
+      _bindTiTelegramMsgButtons();
+
+    } else if (event.type === "error") {
+      _clearAll();
+      es.close();
+      State.ti.es = null;
+      const aiSec = $("#tiAiSection");
+      if (aiSec) { aiSec.style.display = ""; aiSec.innerHTML = `<div class="card" style="border-left:3px solid var(--danger)"><div class="muted">Error: ${esc(event.text || "Unknown error")}</div></div>`; }
+      if (btn) { btn.disabled = false; btn.textContent = "Search"; }
+    }
+  };
+
+  es.onerror = () => {
+    _clearAll();
+    es.close();
+    State.ti.es = null;
+    if (btn) { btn.disabled = false; btn.textContent = "Search"; }
+  };
+}
+
+function _renderTiAnalysis(a) {
+  const lvlColor = { critical: "critical", high: "high", medium: "medium", low: "low", clean: "info" };
+  const lvlLabel = { critical: "CRITICAL", high: "HIGH", medium: "MEDIUM", low: "LOW", clean: "CLEAN" };
+  return `
+    <div class="card" style="margin-top:8px;border-left:3px solid var(--${lvlColor[a.threat_level] || "info"})">
+      <div class="row spread" style="margin-bottom:8px">
+        <div>
+          <span class="pill ${lvlColor[a.threat_level] || "info"}" style="font-size:1.1em">${lvlLabel[a.threat_level] || "UNKNOWN"}</span>
+          <span class="muted" style="margin-left:8px">Confidence: ${a.confidence ?? "—"}%</span>
+        </div>
+        <span class="muted" style="font-size:0.85em">AI Analysis</span>
+      </div>
+      <p style="margin:0 0 10px">${esc(a.summary || "")}</p>
+      ${a.findings?.length ? `<div style="margin-bottom:10px"><strong style="font-size:0.9em">Findings</strong>${a.findings.map((f) =>
+        `<div class="row" style="margin:4px 0;gap:6px"><span class="pill ${f.severity || "info"}" style="font-size:0.8em">${esc(f.severity || "info")}</span><span style="flex:1">${esc(f.finding)}</span><span class="muted" style="font-size:0.8em">${esc(f.source || "")}</span></div>`
+      ).join("")}</div>` : ""}
+      ${a.correlations?.length ? `<div style="margin-bottom:10px"><strong style="font-size:0.9em">Cross-Source Correlations</strong>${a.correlations.map((c) => `<div class="muted" style="margin:3px 0">— ${esc(c)}</div>`).join("")}</div>` : ""}
+      ${a.recommendations?.length ? `<div style="margin-bottom:10px"><strong style="font-size:0.9em">Recommendations</strong>${a.recommendations.map((r, i) => `<div style="margin:3px 0">${i + 1}. ${esc(r)}</div>`).join("")}</div>` : ""}
+      ${a.iocs?.length ? `<div><strong style="font-size:0.9em">IOCs</strong><div class="row" style="flex-wrap:wrap;gap:4px;margin-top:4px">${a.iocs.map((ioc) => `<span class="tag">${esc(ioc)}</span>`).join("")}</div></div>` : ""}
+    </div>`;
+}
+
+function _renderTiSourceBody(sourceName, d) {
+  let body = "";
+  const src = { source: sourceName, data: d };
+
+  if (src.source === "shodan") {
+    if (!d.found) { body = `<div class="muted">No results found.</div>`; }
+    else {
+      body = `<div class="row" style="flex-wrap:wrap;gap:6px">${d.ports?.map((p) => `<span class="pill info">${p}</span>`).join("") || ""}</div>
+        <div style="margin-top:6px"><span class="muted">Org:</span> ${esc(d.org || "—")} · <span class="muted">ISP:</span> ${esc(d.isp || "—")} · <span class="muted">Country:</span> ${esc(d.country || "—")}</div>
+        ${d.vulns?.length ? `<div style="margin-top:6px"><span class="muted">Vulns:</span> ${d.vulns.map((v) => `<span class="pill critical" style="margin:2px">${esc(v)}</span>`).join("")}</div>` : ""}
+        ${d.services?.length ? `<div style="margin-top:6px">${d.services.map((s) => `<div class="muted" style="font-size:0.85em">:${s.port}/${s.transport} ${esc(s.product || "")} ${esc(s.version || "")}</div>`).join("")}</div>` : ""}`;
+    }
+  } else if (src.source === "abuseipdb") {
+    const score = d.abuse_score ?? 0;
+    const color = score > 75 ? "critical" : score > 25 ? "high" : "low";
+    body = `<div><span class="pill ${color}" style="font-size:1.1em">Abuse Score: ${score}%</span> · <span class="muted">${d.total_reports || 0} reports</span></div>
+      <div style="margin-top:6px"><span class="muted">ISP:</span> ${esc(d.isp || "—")} · <span class="muted">Country:</span> ${esc(d.country || "—")} · <span class="muted">Tor:</span> ${d.is_tor ? "Yes" : "No"}</div>
+      ${d.recent_reports?.length ? `<div style="margin-top:6px"><span class="muted">Recent reports:</span>${d.recent_reports.map((rp) => `<div style="font-size:0.85em;margin:2px 0">${esc(rp.date || "")} — ${esc(rp.comment || "No comment")}</div>`).join("")}</div>` : ""}`;
+  } else if (src.source === "virustotal") {
+    if (!d.found) { body = `<div class="muted">No results found.</div>`; }
+    else {
+      const mal = d.malicious || 0;
+      const color = mal > 5 ? "critical" : mal > 0 ? "high" : "low";
+      body = `<div class="row" style="gap:8px;flex-wrap:wrap">
+        <span class="pill ${color}">Malicious: ${mal}</span>
+        <span class="pill high">Suspicious: ${d.suspicious || 0}</span>
+        <span class="pill low">Harmless: ${d.harmless || 0}</span>
+        <span class="pill demo">Undetected: ${d.undetected || 0}</span>
+      </div>
+      ${d.tags?.length ? `<div style="margin-top:6px">${d.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join(" ")}</div>` : ""}`;
+    }
+  } else if (src.source === "greynoise") {
+    if (!d.found) { body = `<div class="muted">No results found.</div>`; }
+    else {
+      body = `<div><span class="pill ${d.classification === "malicious" ? "critical" : d.classification === "benign" ? "low" : "info"}">${esc(d.classification || "unknown")}</span>
+        · Noise: ${d.noise ? "Yes" : "No"} · RIOT: ${d.riot ? "Yes" : "No"}</div>
+        ${d.name ? `<div style="margin-top:4px" class="muted">${esc(d.name)}</div>` : ""}
+        ${d.last_seen ? `<div class="muted" style="font-size:0.85em">Last seen: ${esc(d.last_seen)}</div>` : ""}`;
+    }
+  } else if (src.source === "otx") {
+    if (!d.found) { body = `<div class="muted">No results found.</div>`; }
+    else {
+      body = `<div><span class="muted">Pulses:</span> <strong>${d.pulse_count || 0}</strong></div>
+        ${d.pulses?.length ? d.pulses.map((p) => `<div style="margin:4px 0;padding:4px 0;border-bottom:1px solid var(--border)">
+          <strong>${esc(p.name)}</strong>${p.adversary ? ` · <span class="pill critical">${esc(p.adversary)}</span>` : ""}
+          <div class="muted" style="font-size:0.85em">${esc((p.description || "").substring(0, 150))}</div>
+          ${p.tags?.length ? `<div style="margin-top:2px">${p.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join(" ")}</div>` : ""}
+        </div>`).join("") : ""}`;
+    }
+  } else if (src.source === "telegram") {
+    if (!d.connected) { body = `<div class="muted">Telegram not connected.</div>`; }
+    else if (!d.channels?.length) { body = `<div class="muted">No channels found for this query.</div>`; }
+    else {
+      body = d.channels.map((ch) => `
+        <div class="row spread" style="padding:4px 0;border-bottom:1px solid var(--border)">
+          <div><strong>${esc(ch.title)}</strong>${ch.username ? ` <span class="muted">@${esc(ch.username)}</span>` : ""}${ch.participants_count ? ` <span class="muted">· ${ch.participants_count.toLocaleString()}</span>` : ""}</div>
+          <button class="btn sm" data-ch="${esc(ch.username || ch.id)}" data-action="view-msgs">View</button>
+        </div>`).join("");
+    }
+  }
+
+  if (!body) body = `<div class="muted" style="font-size:0.85em"><pre style="margin:0;overflow:auto;max-height:200px">${esc(JSON.stringify(d, null, 2))}</pre></div>`;
+  return body;
+}
+
+function _renderTiSource(src, query) {
+  const hdr = `<div class="row spread" style="margin-bottom:4px"><strong style="text-transform:uppercase">${esc(src.source)}</strong><span class="pill ${src.status === "ok" ? "low" : "critical"}">${esc(src.status)}</span></div>`;
+  if (src.status !== "ok") return `<div class="card" style="margin-top:8px">${hdr}<div class="muted">${esc(src.error || "Failed")}</div></div>`;
+  const body = _renderTiSourceBody(src.source, src.data || {});
+  return `<div class="card" style="margin-top:8px">${hdr}${body}</div>`;
+}
+
+function _bindTiTelegramMsgButtons() {
+  document.querySelectorAll("[data-action='view-msgs']").forEach((btn) => {
+    btn.addEventListener("click", () => _loadChannelMessages(btn.dataset.ch));
+  });
+}
+
+async function _loadChannelMessages(channel) {
+  const box = $("#tgMessages");
+  box.innerHTML = `<div class="card"><div class="muted">Loading messages from ${esc(channel)}…</div></div>`;
+  try {
+    const msgs = await api(`/api/telegram/channels/messages/${encodeURIComponent(channel)}?limit=30`);
+    if (!msgs.length) { box.innerHTML = `<div class="card"><div class="muted">No messages found.</div></div>`; return; }
+    box.innerHTML = `
+      <div class="card">
+        <div class="row spread" style="margin-bottom:8px">
+          <h3 style="margin:0">${esc(channel)} — Recent Messages</h3>
+          <span class="muted">${msgs.length} messages</span>
+        </div>
+        <div style="max-height:500px;overflow-y:auto">
+          ${msgs.map((m) => `
+            <div style="padding:8px 0;border-bottom:1px solid var(--border)">
+              <div class="row spread">
+                <span class="muted" style="font-size:0.8em">${m.date ? new Date(m.date).toLocaleString() : ""}</span>
+                <span class="muted" style="font-size:0.8em">${m.views ? m.views + " views" : ""} ${m.media_type ? "· " + m.media_type : ""}</span>
+              </div>
+              <div style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(m.text).substring(0, 1000)}${m.text && m.text.length > 1000 ? "…" : ""}</div>
+            </div>`).join("")}
+        </div>
+      </div>`;
+  } catch (e) { box.innerHTML = `<div class="card"><div class="muted" style="color:var(--danger)">${esc(e.message)}</div></div>`; }
+}
+
+function _bindTgAuth() {
+  const statusEl = $("#tgStatus");
+  const phone = () => $("#tgPhone").value.trim();
+
+  $("#tgSendCode").addEventListener("click", async () => {
+    if (!phone()) { toast("Masukkan nomor telepon", "warn"); return; }
+    statusEl.textContent = "Sending verification code…";
+    try {
+      await api("/api/telegram/auth/send-code", { method: "POST", body: JSON.stringify({ phone: phone() }) });
+      $("#tgStep2").hidden = false;
+      statusEl.textContent = "Code sent! Cek Telegram kamu.";
+      toast("Verification code sent", "success");
+    } catch (e) { statusEl.textContent = e.message; toast(e.message, "error"); }
+  });
+
+  $("#tgVerify").addEventListener("click", async () => {
+    const code = $("#tgCode").value.trim();
+    if (!code) return;
+    statusEl.textContent = "Verifying…";
+    try {
+      const r = await api("/api/telegram/auth/verify", { method: "POST", body: JSON.stringify({ phone: phone(), code }) });
+      if (r.needs_2fa) {
+        $("#tgStep2FA").hidden = false;
+        statusEl.textContent = "Akun punya 2FA — masukkan password Telegram.";
+        return;
+      }
+      toast("Telegram connected!", "success");
+      viewThreatIntel();
+    } catch (e) { statusEl.textContent = e.message; toast(e.message, "error"); }
+  });
+
+  const verify2FA = async () => {
+    const code = $("#tgCode").value.trim();
+    const pw = $("#tg2FA").value.trim();
+    if (!pw) return;
+    statusEl.textContent = "Verifying 2FA…";
+    try {
+      await api("/api/telegram/auth/verify", { method: "POST", body: JSON.stringify({ phone: phone(), code, password: pw }) });
+      toast("Telegram connected!", "success");
+      viewThreatIntel();
+    } catch (e) { statusEl.textContent = e.message; toast(e.message, "error"); }
+  };
+  const btn2FA = $("#tgVerify2FA");
+  if (btn2FA) btn2FA.addEventListener("click", verify2FA);
 }
 
 /* ----------------------------- Planned modules ----------------------------- */

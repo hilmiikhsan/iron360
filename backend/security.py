@@ -11,7 +11,7 @@ import hmac
 import secrets
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -58,6 +58,7 @@ def create_token(user: User) -> str:
 
 def get_current_user(
     token: str | None = Depends(oauth2_scheme),
+    _auth: str | None = Query(None),  # SSE/EventSource fallback (no custom headers)
     db: Session = Depends(get_db),
 ) -> User:
     cred_exc = HTTPException(
@@ -65,8 +66,10 @@ def get_current_user(
         detail="Not authenticated",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    if not token or token in _blacklisted_tokens:
+    resolved = token or _auth
+    if not resolved or resolved in _blacklisted_tokens:
         raise cred_exc
+    token = resolved
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_alg])
         user_id = int(payload.get("sub"))
