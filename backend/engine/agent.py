@@ -12,7 +12,7 @@ from typing import Callable
 
 from ..config import get_settings
 from ..models import Target
-from . import executor, tools, knowledge
+from . import executor, tools, knowledge, skill_loader
 
 settings = get_settings()
 Emit = Callable[[dict], None]
@@ -144,7 +144,51 @@ def run_agent_turn(
         f"Engagement: {engagement_label}\n"
         f"In-scope hosts: {scope_str}"
     )
-    system = AGENT_SYSTEM.format(target_context=target_ctx)
+
+    # Inject relevant skills from the 520-skill KB based on the latest operator message
+    skill_ctx = ""
+    last_user_msg = ""
+    for m in reversed(messages):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            last_user_msg = m["content"]
+            break
+    if last_user_msg:
+        # Phase-based skills (recon, web, exploit, content phases)
+        for phase in ("recon", "web", "vuln", "exploit", "content"):
+            if any(kw in last_user_msg.lower() for kw in {
+                "recon": ["recon", "subdomain", "enum", "osint", "discovery"],
+                "web": ["web", "http", "endpoint", "api", "login", "form", "xss", "sqli", "sql", "injection", "csrf", "idor", "ssrf", "lfi", "rce", "upload", "bypass", "auth", "oauth"],
+                "vuln": ["vuln", "scan", "nuclei", "cve", "nikto", "nmap"],
+                "exploit": ["exploit", "payload", "poc", "shellcode", "rce", "command injection", "lfi", "file inclusion"],
+                "content": ["directory", "fuzz", "wordlist", "gobuster", "ffuf", "dirsearch", "ferox"],
+            }[phase]):
+                ctx = skill_loader.get_skills_for_phase(phase, max_skills=2)
+                if ctx:
+                    skill_ctx += ctx + "\n\n"
+                break
+        # Finding-specific skills based on keywords in user message
+        for vuln_kw in ["sqli", "sql injection", "xss", "cross-site", "idor", "ssrf", "lfi", "rce",
+                         "csrf", "xxe", "ssti", "open redirect", "auth bypass", "race condition",
+                         "file upload", "subdomain", "recon", "osint"]:
+            if vuln_kw in last_user_msg.lower():
+                ctx = skill_loader.get_skills_for_finding(vuln_kw, max_skills=2)
+                if ctx:
+                    skill_ctx += ctx + "\n\n"
+                break
+        # Free-text search for anything else
+        if not skill_ctx:
+            results = skill_loader.search_skills(last_user_msg, max_results=3)
+            if results:
+                skill_ctx = skill_loader.get_skills_by_category(
+                    results[0]["categories"][0] if results[0].get("categories") else "web",
+                    max_skills=2,
+                )
+
+    skill_section = ""
+    if skill_ctx.strip():
+        skill_section = "\n\n## Loaded Methodology Skills\n" + skill_ctx.strip()
+
+    system = AGENT_SYSTEM.format(target_context=target_ctx) + skill_section
 
     max_iterations = 25
     iteration = 0
